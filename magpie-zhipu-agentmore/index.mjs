@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { createServer } from "node:http"
 
 const PROVIDER_ID = "zhipu-agentmore"
 const PROVIDER_NAME = "智谱清言 AgentMore"
@@ -38,6 +39,32 @@ function decodeJwtPayload(jwt) {
   } catch {
     return null
   }
+}
+
+// Extracts chatglm_refresh_token or chatglm_token from raw string (cURL, cookie header, JSON, or bare JWT)
+function extractTokenFromInput(raw = "") {
+  const text = String(raw || "").trim()
+  if (!text) return ""
+
+  // 1. Prefer chatglm_refresh_token=... if present in cURL or Cookie string
+  const refreshMatch = text.match(/chatglm_refresh_token=([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/)
+  if (refreshMatch) return refreshMatch[1]
+
+  // 2. Check chatglm_token=...
+  const accessMatch = text.match(/chatglm_token=([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/)
+  if (accessMatch) return accessMatch[1]
+
+  // 3. Find all JWT-shaped tokens in text and prefer the one with type === "refresh"
+  const jwts = text.match(/eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g)
+  if (jwts && jwts.length > 0) {
+    for (const candidate of jwts) {
+      const p = decodeJwtPayload(candidate)
+      if (p?.type === "refresh") return candidate
+    }
+    return jwts[0]
+  }
+
+  return text
 }
 
 async function refreshAccessToken(refreshToken, deviceId = DEFAULT_DEVICE_ID) {
@@ -95,6 +122,184 @@ async function fetchScoreRecords(accessToken, deviceId = DEFAULT_DEVICE_ID) {
     return data.result.list
   }
   return []
+}
+
+async function verifyAndBuildAuth(rawInput) {
+  const rawToken = extractTokenFromInput(rawInput)
+  if (!rawToken) return { type: "failed", error: "未检测到有效的智谱清言 Token" }
+
+  const payload = decodeJwtPayload(rawToken)
+  const deviceId = payload?.device_id || randomUUID().replace(/-/g, "")
+  let access = rawToken
+  let refresh = rawToken
+  let expires = payload?.exp ? payload.exp * 1000 : Date.now() + 24 * 3600 * 1000
+
+  if (payload?.type === "refresh") {
+    const renewed = await refreshAccessToken(rawToken, deviceId)
+    access = renewed.access
+    refresh = renewed.refresh
+    expires = renewed.expires
+  }
+
+  const info = await fetchUserInfo(access, deviceId)
+  return {
+    type: "success",
+    access,
+    refresh,
+    expires,
+    accountId: info?.profile?.nickname?.show_value || info?.nickname || payload?.sub || "智谱用户",
+    uid: info?._id || payload?.uid || "",
+    deviceId,
+  }
+}
+
+// Local browser sign-in guide page with bookmarklet & auto-extracting input
+function startBrowserLoginServer() {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let resolveToken
+    let rejectToken
+    const tokenPromise = new Promise((res, rej) => {
+      resolveToken = res
+      rejectToken = rej
+    })
+
+    const server = createServer(async (req, res) => {
+      res.setHeader("Access-Control-Allow-Origin", "*")
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+      res.setHeader("Access-Control-Allow-Headers", "*")
+
+      if (req.method === "OPTIONS") {
+        res.writeHead(204)
+        res.end()
+        return
+      }
+
+      const u = new URL(req.url, "http://127.0.0.1")
+
+      if (u.pathname === "/callback") {
+        let token = u.searchParams.get("token") || ""
+        if (req.method === "POST") {
+          let body = ""
+          for await (const chunk of req) body += chunk
+          try {
+            const parsed = JSON.parse(body)
+            token = parsed.token || parsed.cookie || body
+          } catch {
+            token = body
+          }
+        }
+        const extracted = extractTokenFromInput(token)
+        if (!extracted || !extracted.startsWith("eyJ")) {
+          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" })
+          res.end(JSON.stringify({ ok: false, error: "未识别到有效的 JWT Token，请确保已登录 agentmore.chatglm.cn" }))
+          return
+        }
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" })
+        res.end(JSON.stringify({ ok: true }))
+        if (!settled) {
+          settled = true
+          resolveToken(extracted)
+          setTimeout(() => server.close(), 1000)
+        }
+        return
+      }
+
+      const addr = server.address()
+      const port = typeof addr === "object" && addr ? addr.port : 0
+      const consoleSnippet = `fetch("http://127.0.0.1:${port}/callback",{method:"POST",body:document.cookie}).then(()=>alert("✅ 已自动发送至 Magpie，请回到 Magpie 查看！"))`
+
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>登录智谱清言 (AgentMore) - Magpie 授权向导</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f7fb; color: #1f2329; margin: 0; padding: 36px 16px; }
+    .card { max-width: 660px; margin: 0 auto; background: #fff; border-radius: 14px; padding: 28px 32px; box-shadow: 0 8px 28px rgba(0,0,0,0.06); }
+    h2 { margin-top: 0; font-size: 20px; display: flex; align-items: center; gap: 8px; }
+    .step { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
+    .step-title { font-weight: 600; margin-bottom: 8px; color: #0f172a; }
+    .btn { display: inline-block; background: #4f46e5; color: #fff; text-decoration: none; padding: 9px 18px; border-radius: 8px; font-weight: 500; font-size: 14px; border: none; cursor: pointer; }
+    .btn:hover { background: #4338ca; }
+    .btn-outline { background: #eef2ff; color: #4f46e5; border: 1px solid #c7d2fe; }
+    code { background: #1e293b; color: #38bdf8; padding: 10px 12px; border-radius: 8px; display: block; font-size: 12px; word-break: break-all; margin: 8px 0; user-select: all; }
+    textarea { width: 100%; box-sizing: border-box; height: 80px; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; font-family: monospace; font-size: 12px; margin-top: 8px; }
+    .status { margin-top: 12px; font-size: 14px; font-weight: 500; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>🚀 智谱清言 (AgentMore) 账号一键接入 Magpie</h2>
+    <div class="step">
+      <div class="step-title">第一步：在浏览器打开并登录智谱清言网页版</div>
+      <a class="btn" href="https://agentmore.chatglm.cn/" target="_blank">👉 点此打开 agentmore.chatglm.cn 登录账号</a>
+    </div>
+
+    <div class="step">
+      <div class="step-title">第二步（方式 A - 极速自动回传）：在智谱清言网页按 F12 -> Console (控制台) 粘贴运行</div>
+      <div style="font-size:13px;color:#475569;">复制下方命令，在已登录的 <b>agentmore.chatglm.cn</b> 页面按 <b>F12</b> 打开控制台 (Console) 粘贴并回车，即可全自动识别并回传给 Magpie：</div>
+      <code id="cmd">${consoleSnippet.replace(/</g, "&lt;")}</code>
+      <button class="btn btn-outline" onclick="navigator.clipboard.writeText(document.getElementById('cmd').innerText);this.innerText='✅ 已复制命令，去智谱网页 F12 Console 粘贴回车即可'">📋 一键复制自动提取命令</button>
+    </div>
+
+    <div class="step">
+      <div class="step-title">第二步（方式 B - 智能识别粘贴）：随便粘贴 Cookie / cURL / Token</div>
+      <div style="font-size:13px;color:#475569;">你也可以把抓包的整段 <b>cURL</b>、整段 <b>Cookie</b> 或 <b>chatglm_refresh_token</b> 随便粘在下面，系统会自动提取出长效 refresh_token：</div>
+      <textarea id="raw" placeholder="在此粘贴 cURL、document.cookie 或 chatglm_refresh_token..."></textarea>
+      <div style="margin-top:10px;">
+        <button class="btn" onclick="submitToken()">✅ 自动识别并完成登录</button>
+      </div>
+      <div id="msg" class="status"></div>
+    </div>
+  </div>
+  <script>
+    async function submitToken() {
+      const val = document.getElementById('raw').value.trim();
+      const msg = document.getElementById('msg');
+      if (!val) { msg.style.color = '#dc2626'; msg.innerText = '请先粘贴内容'; return; }
+      const res = await fetch('/callback', { method: 'POST', body: val });
+      const data = await res.json();
+      if (data.ok) {
+        msg.style.color = '#16a34a';
+        msg.innerText = '🎉 识别成功！已自动绑定到 Magpie，你可以关闭此页面了。';
+      } else {
+        msg.style.color = '#dc2626';
+        msg.innerText = '❌ ' + (data.error || '识别失败');
+      }
+    }
+  </script>
+</body>
+</html>`)
+    })
+
+    server.on("error", reject)
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address()
+      const port = typeof addr === "object" && addr ? addr.port : 0
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        waitForToken: (signal) =>
+          new Promise((res, rej) => {
+            if (signal?.aborted) {
+              server.close()
+              return rej(new Error("登录已取消"))
+            }
+            signal?.addEventListener(
+              "abort",
+              () => {
+                settled = true
+                server.close()
+                rej(new Error("登录已取消"))
+              },
+              { once: true },
+            )
+            tokenPromise.then(res, rej)
+          }),
+      })
+    })
+  })
 }
 
 const MODELS = {
@@ -241,17 +446,14 @@ export async function ZhipuAgentMorePlugin() {
           const rule = info?.member_info?.score_rule || "清言积分"
 
           const nowSec = Math.floor(Date.now() / 1000)
-          // Group active positive score grants by expiry time
           let totalGranted = 0
-          const expiryBuckets = new Map() // expired_at (sec) -> sum of score
+          const expiryBuckets = new Map()
           for (const rec of records) {
             const sc = Number(rec?.score ?? 0)
             const exp = Number(rec?.expired_at ?? 0)
             if (sc > 0 && exp > nowSec) {
               totalGranted += sc
-              // Group into same-hour bucket so grants from same task batch merge cleanly
-              const bucketExp = exp
-              expiryBuckets.set(bucketExp, (expiryBuckets.get(bucketExp) || 0) + sc)
+              expiryBuckets.set(exp, (expiryBuckets.get(exp) || 0) + sc)
             }
           }
 
@@ -259,9 +461,8 @@ export async function ZhipuAgentMorePlugin() {
           const usedAmount = round(Math.max(0, limit - leftScore))
           const usedPct = limit > 0 ? Math.max(0, Math.min(100, (usedAmount / limit) * 100)) : 0
 
-          // Find soonest expiring batch
           const sortedExpiries = [...expiryBuckets.entries()].sort((a, b) => a[0] - b[0])
-          const soonest = sortedExpiries[0] // [expSec, amount]
+          const soonest = sortedExpiries[0]
 
           const mainWindow = {
             name: "总积分",
@@ -281,8 +482,7 @@ export async function ZhipuAgentMorePlugin() {
 
           const windows = [mainWindow]
 
-          // Add sub-windows for each distinct expiry tier (e.g. 今日登录 24h, 邀请奖励 30天, 任务奖励 365天)
-          const tierMap = new Map() // label -> { score, expSec }
+          const tierMap = new Map()
           for (const rec of records) {
             const sc = Number(rec?.score ?? 0)
             const exp = Number(rec?.expired_at ?? 0)
@@ -606,48 +806,39 @@ export async function ZhipuAgentMorePlugin() {
       methods: [
         {
           type: "oauth",
-          label: "使用 chatglm_refresh_token 登录智谱清言 (AgentMore)",
+          label: "在浏览器打开智谱清言登录向导 (自动识别 Token)",
+          authorize: async () => {
+            const srv = await startBrowserLoginServer()
+            return {
+              url: srv.url,
+              instructions: "已在浏览器打开智谱清言登录向导，按页面提示一键回传即可自动完成登录...",
+              method: "auto",
+              callback: async (_code, { signal } = {}) => {
+                const rawToken = await srv.waitForToken(signal)
+                return verifyAndBuildAuth(rawToken)
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "直接粘贴 cURL / Cookie / chatglm_refresh_token 登录",
           prompts: [
             {
               key: "token",
-              message: "请输入 agentmore.chatglm.cn Cookie 中的 chatglm_refresh_token (或 chatglm_token)",
-              placeholder: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
+              message: "直接粘贴整段 cURL、Cookie 或 chatglm_refresh_token（自动识别提取）",
+              placeholder: "支持直接粘贴 Copy as cURL、document.cookie 或 eyJhbGci...",
               required: true,
             },
           ],
           authorize: async (inputs) => {
-            const rawToken = String(inputs?.token || "").trim()
+            const rawInput = String(inputs?.token || "").trim()
             return {
               url: "",
-              instructions: "正在验证智谱清言 Token...",
+              instructions: "正在自动提取并验证智谱清言 Token...",
               method: "auto",
               opened: true,
-              callback: async () => {
-                if (!rawToken) return { type: "failed", error: "Token 不能为空" }
-                const payload = decodeJwtPayload(rawToken)
-                const deviceId = payload?.device_id || randomUUID().replace(/-/g, "")
-                let access = rawToken
-                let refresh = rawToken
-                let expires = payload?.exp ? payload.exp * 1000 : Date.now() + 24 * 3600 * 1000
-
-                if (payload?.type === "refresh") {
-                  const renewed = await refreshAccessToken(rawToken, deviceId)
-                  access = renewed.access
-                  refresh = renewed.refresh
-                  expires = renewed.expires
-                }
-
-                const info = await fetchUserInfo(access, deviceId)
-                return {
-                  type: "success",
-                  access,
-                  refresh,
-                  expires,
-                  accountId: info?.profile?.nickname?.show_value || info?.nickname || payload?.sub || "智谱用户",
-                  uid: info?._id || payload?.uid || "",
-                  deviceId,
-                }
-              },
+              callback: async () => verifyAndBuildAuth(rawInput),
             }
           },
         },
