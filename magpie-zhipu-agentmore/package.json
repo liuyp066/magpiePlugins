@@ -1,0 +1,16 @@
+{
+  "name": "magpie-zhipu-agentmore",
+  "version": "1.0.0",
+  "description": "智谱清言 (AgentMore) 订阅插件：支持自动签到领每日 200 积分、实时查看剩余积分余额、自动续期 Token，直接调用 GLM-5.3 / GLM-5.3-Flash 深度思考模型",
+  "type": "module",
+  "main": "./index.mjs",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "zhipu",
+    "chatglm",
+    "agentmore"
+  ],
+  "license": "MIT"
+}
